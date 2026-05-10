@@ -9,7 +9,7 @@ import 'package:logging/logging.dart';
 
 // GenUI surfaces require a catalogId that matches one of the controller catalogs.
 const String kBasicCatalogId =
-    'https://a2ui.org/specification/v0_9/basic_catalog.json';
+    'https://a2ui.org/specification/v0_8/basic_catalog.json';
 
 void main() {
   // Setup logging.
@@ -211,20 +211,144 @@ class _ChatScreenState extends State<ChatScreen> {
     return null;
   }
 
-  Map<String, Object?>? _convertBackendComponent(
+  /// Values inside backend `context[]` entries (path bindings, literals).
+  Object? _bindingValueToGenUi(Object? v) {
+    if (v is Map<String, dynamic> && v['path'] is String) {
+      return <String, Object?>{
+        'path': _normalizePathPreserveRelative(v['path'] as String),
+      };
+    }
+    return v;
+  }
+
+  /// Backend sometimes sends `action: { name, context: [{key,value},...] }`
+  /// which does not match GenUI v0.9 (`event` or `functionCall` only).
+  Map<String, Object?> _normalizeBackendAction(Map<String, dynamic> raw) {
+    if (raw.containsKey('event') || raw.containsKey('functionCall')) {
+      return Map<String, Object?>.from(raw);
+    }
+    final name = raw['name'];
+    final ctx = raw['context'];
+    if (name is! String) {
+      return Map<String, Object?>.from(raw);
+    }
+
+    // Prefer built-in client function when this is clearly an open-URL action.
+    if (name.toUpperCase() == 'OPEN_URL' && ctx is List) {
+      Object? urlVal;
+      for (final item in ctx) {
+        if (item is Map<String, dynamic> && item['key'] == 'url') {
+          urlVal = item['value'];
+          break;
+        }
+      }
+      if (urlVal != null) {
+        return <String, Object?>{
+          'functionCall': <String, Object?>{
+            'call': 'openUrl',
+            'args': <String, Object?>{'url': _bindingValueToGenUi(urlVal)},
+          },
+        };
+      }
+    }
+
+    Map<String, Object?>? contextMap;
+    if (ctx is List) {
+      contextMap = <String, Object?>{};
+      for (final item in ctx) {
+        if (item is Map<String, dynamic> && item['key'] is String) {
+          contextMap[item['key'] as String] =
+              _bindingValueToGenUi(item['value']);
+        }
+      }
+    } else if (ctx is Map<String, dynamic>) {
+      contextMap = Map<String, Object?>.from(ctx);
+    }
+
+    return <String, Object?>{
+      'event': <String, Object?>{
+        'name': name,
+        if (contextMap != null && contextMap.isNotEmpty) 'context': contextMap,
+      },
+    };
+  }
+
+  Map<String, Object?>? _propsForCatalogType(
+    String surfaceId,
+    String type,
+    Map<String, dynamic> propsRaw,
+    Object? Function(Object? children) convertChildren,
+  ) {
+    switch (type) {
+      case 'Column':
+      case 'Row':
+        final out = <String, Object?>{};
+        if (propsRaw['justify'] is String) out['justify'] = propsRaw['justify'];
+        if (propsRaw['align'] is String) out['align'] = propsRaw['align'];
+        if (propsRaw.containsKey('children')) {
+          out['children'] = convertChildren(propsRaw['children']);
+        }
+        return out;
+      case 'Card':
+        final child = propsRaw['child'];
+        if (child is String) {
+          return <String, Object?>{
+            'child': _remapComponentId(surfaceId, child),
+          };
+        }
+        return <String, Object?>{};
+      case 'Text':
+        return <String, Object?>{
+          'text': _convertBackendTextRef(propsRaw['text']) ?? '',
+          if (propsRaw['usageHint'] is String) 'variant': propsRaw['usageHint'],
+        };
+      case 'Image':
+        final url = propsRaw['url'];
+        final altText = propsRaw['altText'];
+        final out = <String, Object?>{};
+        if (url is Map<String, dynamic> && url['path'] is String) {
+          out['url'] = <String, Object?>{
+            'path': _normalizePathPreserveRelative(url['path'] as String),
+          };
+        }
+        final desc = _convertBackendTextRef(altText);
+        if (desc != null) out['description'] = desc;
+        if (propsRaw['usageHint'] is String) {
+          out['variant'] = propsRaw['usageHint'];
+        }
+        return out;
+      case 'List':
+        final out = <String, Object?>{};
+        if (propsRaw.containsKey('children')) {
+          out['children'] = convertChildren(propsRaw['children']);
+        }
+        if (propsRaw['direction'] is String) {
+          out['direction'] = propsRaw['direction'];
+        }
+        if (propsRaw['align'] is String) out['align'] = propsRaw['align'];
+        return out;
+      default:
+        return null;
+    }
+  }
+
+  /// Converts one backend component row into one or more GenUI v0.9 components.
+  List<Map<String, Object?>> _expandBackendComponent(
     String surfaceId,
     Map<String, dynamic> backendComponentEntry,
   ) {
     final idRaw = backendComponentEntry['id'];
     final componentRaw = backendComponentEntry['component'];
-    if (idRaw is! String || componentRaw is! Map<String, dynamic>) return null;
+    if (idRaw is! String || componentRaw is! Map<String, dynamic>) {
+      return const [];
+    }
 
     final id = _remapComponentId(surfaceId, idRaw);
-    if (componentRaw.length != 1) return null;
+    if (componentRaw.length != 1) return const [];
 
     final type = componentRaw.keys.first;
     final propsRaw = componentRaw[type];
-    if (propsRaw is! Map<String, dynamic>) return null;
+    if (propsRaw is! Map<String, dynamic>) return const [];
 
     Object? convertChildren(Object? children) {
       if (children is! Map<String, dynamic>) return children;
@@ -249,51 +373,82 @@ class _ChatScreenState extends State<ChatScreen> {
       return children;
     }
 
-    final out = <String, Object?>{'id': id, 'component': type};
-    switch (type) {
-      case 'Column':
-      case 'Row':
-        if (propsRaw['justify'] is String) out['justify'] = propsRaw['justify'];
-        if (propsRaw['align'] is String) out['align'] = propsRaw['align'];
-        if (propsRaw.containsKey('children')) {
-          out['children'] = convertChildren(propsRaw['children']);
-        }
-      case 'Card':
-        final child = propsRaw['child'];
-        if (child is String) out['child'] = _remapComponentId(surfaceId, child);
-      case 'Text':
-        out['text'] = _convertBackendTextRef(propsRaw['text']) ?? '';
-        if (propsRaw['usageHint'] is String) {
-          out['variant'] = propsRaw['usageHint'];
-        }
-      case 'Image':
-        final url = propsRaw['url'];
-        final altText = propsRaw['altText'];
-        if (url is Map<String, dynamic> && url['path'] is String) {
-          out['url'] = <String, Object?>{
-            'path': _normalizePathPreserveRelative(url['path'] as String),
-          };
-        }
-        final desc = _convertBackendTextRef(altText);
-        if (desc != null) out['description'] = desc;
-        if (propsRaw['usageHint'] is String) {
-          out['variant'] = propsRaw['usageHint'];
-        }
-      default:
-        for (final entry in propsRaw.entries) {
-          final k = entry.key;
-          final v = entry.value;
-          if (k == 'children') {
-            out['children'] = convertChildren(v);
-          } else if (k == 'child' && v is String) {
-            out['child'] = _remapComponentId(surfaceId, v);
+    if (type == 'Button') {
+      final results = <Map<String, Object?>>[];
+      final childVal = propsRaw['child'];
+      late final String childId;
+      if (childVal is String) {
+        childId = _remapComponentId(surfaceId, childVal);
+      } else if (childVal is Map<String, dynamic> && childVal.length == 1) {
+        childId = '${id}_label';
+        final nestedType = childVal.keys.first;
+        final nestedProps = childVal[nestedType];
+        if (nestedProps is Map<String, dynamic>) {
+          final nestedFields = _propsForCatalogType(
+            surfaceId,
+            nestedType,
+            nestedProps,
+            convertChildren,
+          );
+          if (nestedFields != null) {
+            results.add(<String, Object?>{
+              'id': childId,
+              'component': nestedType,
+              ...nestedFields,
+            });
           } else {
-            out[k] = v;
+            results.add(<String, Object?>{
+              'id': childId,
+              'component': 'Text',
+              'text': '',
+            });
           }
         }
+      } else {
+        childId = '${id}_label';
+      }
+
+      final actionRaw = propsRaw['action'];
+      final actionNorm = actionRaw is Map<String, dynamic>
+          ? _normalizeBackendAction(actionRaw)
+          : <String, Object?>{};
+
+      results.add(<String, Object?>{
+        'id': id,
+        'component': 'Button',
+        'child': childId,
+        'action': actionNorm,
+        if (propsRaw['variant'] is String) 'variant': propsRaw['variant'],
+        if (propsRaw['checks'] is List) 'checks': propsRaw['checks'],
+      });
+      return results;
     }
 
-    return out;
+    final props =
+        _propsForCatalogType(surfaceId, type, propsRaw, convertChildren);
+    if (props != null) {
+      return [
+        <String, Object?>{
+          'id': id,
+          'component': type,
+          ...props,
+        },
+      ];
+    }
+
+    final out = <String, Object?>{'id': id, 'component': type};
+    for (final entry in propsRaw.entries) {
+      final k = entry.key;
+      final v = entry.value;
+      if (k == 'children') {
+        out['children'] = convertChildren(v);
+      } else if (k == 'child' && v is String) {
+        out['child'] = _remapComponentId(surfaceId, v);
+      } else {
+        out[k] = v;
+      }
+    }
+    return [out];
   }
 
   void _ingestBackendA2uiData(Map<String, dynamic> data) {
@@ -332,8 +487,7 @@ class _ChatScreenState extends State<ChatScreen> {
       final converted = <Map<String, Object?>>[];
       for (final c in componentsRaw) {
         if (c is! Map<String, dynamic>) continue;
-        final convertedComponent = _convertBackendComponent(surfaceId, c);
-        if (convertedComponent != null) converted.add(convertedComponent);
+        converted.addAll(_expandBackendComponent(surfaceId, c));
       }
 
       if (converted.isEmpty) return;
@@ -429,12 +583,14 @@ class _ChatScreenState extends State<ChatScreen> {
         // Shape 1: { "content": "<text possibly containing JSON blocks>" }
         final Object? contentRaw = decoded["content"];
         if (contentRaw is String && contentRaw.isNotEmpty) {
+          Logger("Shape 1 taken");
           _transport.addChunk(contentRaw);
           return;
         }
 
         // Shape 2: JSON-RPC/A2A envelope where A2UI is inside result.status.message.parts
         final Object? resultRaw = decoded["result"];
+        Logger("Shape 2 taken");
         if (resultRaw is! Map<String, dynamic>) return;
         final Object? statusRaw = resultRaw["status"];
         if (statusRaw is! Map<String, dynamic>) return;
@@ -528,16 +684,6 @@ class _ChatScreenState extends State<ChatScreen> {
     }
 }
 
-// Helper to update the chat UI
-// void _addAgentMessage(String text) {
-//   setState(() {
-//     // Check if last message was from agent to prevent duplicates in stream
-//     if (_messages.isEmpty || _messages.first.role != Role.model) {
-//        _messages.insert(0, ChatMessage.model(TextPart(text)));
-//     }
-//   });
-// }
-
 
  void _sendMessage(String text) {
     if (text.trim().isEmpty) return;
@@ -593,7 +739,23 @@ class _ChatScreenState extends State<ChatScreen> {
                     constraints: const BoxConstraints(maxWidth: 720),
                     child: Padding(
                       padding: const EdgeInsets.only(bottom: 12),
-                      child: Surface(surfaceContext: _controller.contextFor(id)),
+                      child: Builder(
+                        builder: (context) {
+                          final baseScheme = Theme.of(context).colorScheme;
+                          final surfaceCardScheme = baseScheme.copyWith(
+                            surface: Colors.green.shade100,
+                            onSurface: Colors.green.shade900,
+                          );
+                          return Theme(
+                            data: Theme.of(context).copyWith(
+                              colorScheme: surfaceCardScheme,
+                            ),
+                            child: Surface(
+                              surfaceContext: _controller.contextFor(id),
+                            ),
+                          );
+                        },
+                      ),
                     ),
                   ),
                 );
